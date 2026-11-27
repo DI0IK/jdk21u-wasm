@@ -336,8 +336,8 @@ void WasmCodegen::emit_spill_oops(const WasmSlotType* stack, int32_t sp) {
       _code.write_u8(0x20); _code.write_u32_leb(_oop_sp_local);
       _code.write_u8(0x20); _code.write_u32_leb(stack_local((uint16_t)s, WASM_TYPE_I32));
       _code.write_u8(0x36); _code.write_u32_leb(2); _code.write_u32_leb(slot_off);
-    } else if (s < sp) {
-      // Zero any dead/non-oop stack slot so stale oops are never scanned
+    } else {
+      // Zero any dead/non-oop stack slot (including s >= sp) so stale oops are never scanned
       _code.write_u8(0x20); _code.write_u32_leb(_oop_sp_local);
       _code.write_u8(0x41); _code.write_s32_leb(0);
       _code.write_u8(0x36); _code.write_u32_leb(2); _code.write_u32_leb(slot_off);
@@ -456,6 +456,9 @@ void WasmCodegen::emit_exception_or_unwind(uint32_t bci, uint32_t dispatch_depth
   _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::clear_pending_exception_idx());
   _code.write_u8(0x11); _code.write_u32_leb(1); _code.write_u32_leb(0);
 
+  // Reload local oops in case throwing/matching the exception triggered GC
+  emit_reload_oops(nullptr, 0);
+
   for (u2 i = 0; i < et_len; i++) {
     if (bci < et[i].start_pc || bci >= et[i].end_pc) continue;
     uint16_t hpc = et[i].handler_pc;
@@ -486,6 +489,7 @@ void WasmCodegen::emit_null_check(uint32_t obj_local, uint32_t bci, uint32_t dis
   _code.write_u8(0x20); _code.write_u32_leb(obj_local);
   _code.write_u8(0x45); // i32.eqz
   _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
+  emit_spill_oops(nullptr, 0);
   _code.write_u8(0x20); _code.write_u32_leb(0); // $thread
   _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::throw_npe_idx());
   _code.write_u8(0x11); _code.write_u32_leb(1); _code.write_u32_leb(0);
@@ -499,6 +503,7 @@ void WasmCodegen::emit_bounds_check(uint32_t arr_local, uint32_t idx_local, uint
   _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb((uint32_t)arrayOopDesc::length_offset_in_bytes());
   _code.write_u8(0x4F); // i32.ge_u
   _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
+  emit_spill_oops(nullptr, 0);
   _code.write_u8(0x20); _code.write_u32_leb(0); // $thread
   _code.write_u8(0x20); _code.write_u32_leb(idx_local);
   _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::throw_aioobe_idx());
@@ -756,6 +761,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
         emit_null_check(_tmp_i32[0], bci, dispatch_depth, is_single_block);
         emit_bounds_check(_tmp_i32[0], _tmp_i32[1], bci, dispatch_depth, is_single_block);
         // Type check via wasm_aastore_check($thread, arr, val)
+        emit_spill_oops(nullptr, 0);
         _code.write_u8(0x20); _code.write_u32_leb(0); // $thread
         _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
         _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[2]);
@@ -1255,6 +1261,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
         _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)target_klass);
         _code.write_u8(0x47); // i32.ne
         _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
+        emit_spill_oops(nullptr, 0);
         _code.write_u8(0x20); _code.write_u32_leb(0);
         _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
         _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)target_klass);
@@ -1550,6 +1557,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
       case 0xBF: { // athrow
         _code.write_u8(0x21); _code.write_u32_leb(_tmp_i32[0]); // exc
         sp--;
+        emit_spill_oops(nullptr, 0);
         _code.write_u8(0x20); _code.write_u32_leb(0);
         _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
         _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::athrow_idx());

@@ -168,9 +168,11 @@ extern "C" void wasm_ic_miss_handler(JavaThread* thread, WasmICSlot* ic_slot, oo
   }
   if (target == nullptr) return;
 
-  ic_slot->cached_method = target;
-  ic_slot->cached_jit_id = Atomic::load_acquire(&target->_wasm_jit_entry);
-  Atomic::release_store(&ic_slot->cached_klass, recv_klass);
+  if (Atomic::cmpxchg(&ic_slot->cached_klass, (Klass*)nullptr, (Klass*)1) == nullptr) {
+    ic_slot->cached_method = target;
+    ic_slot->cached_jit_id = Atomic::load_acquire(&target->_wasm_jit_entry);
+    Atomic::release_store(&ic_slot->cached_klass, recv_klass);
+  }
 
   ZeroInterpreter::invoke_method(target, target->from_interpreted_entry(), thread);
 }
