@@ -27,6 +27,13 @@
 #include <jni_util.h>
 #include <jvm_md.h>
 #include <dlfcn.h>
+#ifdef __EMSCRIPTEN__
+JNIEXPORT jboolean JNICALL
+Java_sun_print_CUPSPrinter_initIDs(JNIEnv *env, jobject printObj) {
+    (void)env; (void)printObj;
+    return JNI_FALSE;
+}
+#else
 #include <cups/cups.h>
 #include <cups/ppd.h>
 
@@ -618,3 +625,4 @@ Java_sun_print_CUPSPrinter_getResolutions(JNIEnv *env,
     j2d_ppdClose(ppd);
     unlink(filename);
 }
+#endif

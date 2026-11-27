@@ -211,7 +211,7 @@ $(eval $(call SetupJdkLibrary, BUILD_SYSLOOKUPLIB, \
     CFLAGS := $(CFLAGS_JDKLIB), \
     CXXFLAGS := $(CXXFLAGS_JDKLIB), \
     LDFLAGS := $(LDFLAGS_JDKLIB), \
-    LDFLAGS_linux := -Wl$(COMMA)--no-as-needed, \
+    LDFLAGS_linux := $(if $(filter wasm32,$(OPENJDK_TARGET_CPU)),,-Wl$(COMMA)--no-as-needed), \
     LIBS := $(LIBCXX), \
     LIBS_linux := -lc -lm -ldl, \
 ))

@@ -491,7 +491,14 @@ JavaThread::JavaThread() :
 
   _SleepEvent(ParkEvent::Allocate(this)),
 
-  _lock_stack(this) {
+  _lock_stack(this),
+
+  _wasm_oop_stack_base(nullptr),
+  _wasm_oop_sp(nullptr),
+  _wasm_oop_stack_end(nullptr) {
+  _wasm_oop_stack_base = NEW_C_HEAP_ARRAY(oop, WASM_OOP_STACK_CAPACITY, mtThread);
+  _wasm_oop_sp = _wasm_oop_stack_base;
+  _wasm_oop_stack_end = _wasm_oop_stack_base + WASM_OOP_STACK_CAPACITY;
   set_jni_functions(jni_functions());
 
 #if INCLUDE_JVMCI
@@ -644,6 +651,13 @@ JavaThread::~JavaThread() {
   // All Java related clean up happens in exit
   ThreadSafepointState::destroy(this);
   if (_thread_stat != nullptr) delete _thread_stat;
+
+  if (_wasm_oop_stack_base != nullptr) {
+    FREE_C_HEAP_ARRAY(oop, _wasm_oop_stack_base);
+    _wasm_oop_stack_base = nullptr;
+    _wasm_oop_sp = nullptr;
+    _wasm_oop_stack_end = nullptr;
+  }
 
 #if INCLUDE_JVMCI
   if (JVMCICounterSize > 0) {
@@ -1370,6 +1384,13 @@ void JavaThread::oops_do_no_frames(OopClosure* f, CodeBlobClosure* cf) {
 }
 
 void JavaThread::oops_do_frames(OopClosure* f, CodeBlobClosure* cf) {
+  if (_wasm_oop_stack_base != nullptr) {
+    for (oop* p = _wasm_oop_stack_base; p < _wasm_oop_sp; p++) {
+      if (*p != nullptr) {
+        f->do_oop(p);
+      }
+    }
+  }
   if (!has_last_Java_frame()) {
     return;
   }

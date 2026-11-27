@@ -585,6 +585,16 @@ const int ObjectAlignmentInBytes = 8;
   product(bool, PrintCompilation, false,                                    \
           "Print compilations")                                             \
                                                                             \
+  product(bool, TraceWasmJit, false,                                        \
+          "Trace Wasm JIT compilation and linking")                         \
+                                                                            \
+  product(bool, DisableWasmJit, false,                                      \
+          "Disable Wasm JIT compilation and execution")                     \
+                                                                            \
+  product(intx, WasmCompileThreshold, 200,                                  \
+          "Invocation count threshold for Wasm JIT compilation")            \
+          range(1, max_jint)                                                \
+                                                                            \
   product(intx, RepeatCompilation, 0, DIAGNOSTIC,                           \
           "Repeat compilation without installing code (number of times)")   \
           range(0, max_jint)                                                \

@@ -24,6 +24,9 @@
  */
 
 #include "precompiled.hpp"
+#ifdef ZERO
+#include "wasm_jit/wasmCompileBroker.hpp"
+#endif
 #include "cds/cds_globals.hpp"
 #include "cds/metaspaceShared.hpp"
 #include "classfile/classLoader.hpp"
@@ -690,6 +693,9 @@ jint Threads::create_vm(JavaVMInitArgs* args, bool* canTryAgain) {
 
   // Signal Dispatcher needs to be started before VMInit event is posted
   os::initialize_jdk_signal_support(CHECK_JNI_ERR);
+#ifdef ZERO
+  WasmCompileBroker::initialize(CHECK_JNI_ERR);
+#endif
 
   // Start Attach Listener if +StartAttachListener or it can't be started lazily
   if (!DisableAttachMechanism) {

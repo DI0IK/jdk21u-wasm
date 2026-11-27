@@ -741,7 +741,16 @@ void* os::get_default_process_handle() {
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void* wasm_static_dlsym(const char* name);
+#endif
+
 void* os::dll_lookup(void* handle, const char* name) {
+#ifdef __EMSCRIPTEN__
+  if (handle == (void*)0x1 || handle == nullptr) {
+    return wasm_static_dlsym(name);
+  }
+#endif
   return dlsym(handle, name);
 }
 

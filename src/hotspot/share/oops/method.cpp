@@ -119,6 +119,10 @@ Method::Method(ConstMethod* xconst, AccessFlags access_flags, Symbol* name) {
   NOT_PRODUCT(set_compiled_invocation_count(0);)
   // Name is very useful for debugging.
   NOT_PRODUCT(_name = name;)
+
+  _wasm_jit_entry = 0;
+  _wasm_compile_state = 0;
+  _wasm_invocation_count = 0;
 }
 
 // Release Method*.  The nmethod will be gone when we get here because

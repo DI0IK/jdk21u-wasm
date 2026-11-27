@@ -45,6 +45,8 @@
   #define SYS_membarrier 389
   #elif defined(ALPHA)
   #define SYS_membarrier 517
+  #elif defined(__EMSCRIPTEN__)
+  #define SYS_membarrier -1
   #else
   #error define SYS_membarrier for the arch
   #endif
@@ -68,7 +70,13 @@ enum membarrier_cmd {
 #define guarantee_with_errno(cond, msg) check_with_errno(guarantee, cond, msg)
 
 static int membarrier(int cmd, unsigned int flags, int cpu_id) {
+#ifdef __EMSCRIPTEN__
+  (void)cmd; (void)flags; (void)cpu_id;
+  errno = ENOSYS;
+  return -1;
+#else
   return syscall(SYS_membarrier, cmd, flags, cpu_id); // cpu_id only on >= 5.10
+#endif
 }
 
 bool LinuxSystemMemoryBarrier::initialize() {

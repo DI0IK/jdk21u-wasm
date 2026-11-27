@@ -1377,6 +1377,47 @@ static int getFlags(int sock, const char *ifname, int *flags) {
 
 #endif /* __linux__ */
 
+#if defined(__EMSCRIPTEN__)
+static int openSocketWithFallback(JNIEnv *env, const char *ifname) {
+    (void)env; (void)ifname;
+    return socket(AF_INET, SOCK_DGRAM, 0);
+}
+
+static netif *enumIPv4Interfaces(JNIEnv *env, int sock, netif *ifs) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return addif(env, sock, "lo", ifs, (struct sockaddr *)&sin, NULL, AF_INET, 8);
+}
+
+static netif *enumIPv6Interfaces(JNIEnv *env, int sock, netif *ifs) {
+    (void)env; (void)sock;
+    return ifs;
+}
+
+static int getMacAddress(JNIEnv *env, const char *ifname, const struct in_addr *addr, unsigned char *buf) {
+    (void)env; (void)ifname; (void)addr; (void)buf;
+    return -1;
+}
+
+static int getMTU(JNIEnv *env, int sock, const char *ifname) {
+    (void)env; (void)sock; (void)ifname;
+    return 65536;
+}
+
+static int getFlags(int sock, const char *ifname, int *flags) {
+    (void)sock; (void)ifname;
+    *flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+    return 0;
+}
+
+static int getIndex(int sock, const char *ifname) {
+    (void)sock; (void)ifname;
+    return 1;
+}
+#endif /* __EMSCRIPTEN__ */
+
 /** AIX **/
 #if defined(_AIX)
 

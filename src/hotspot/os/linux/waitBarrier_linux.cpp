@@ -26,8 +26,14 @@
 #include "runtime/orderAccess.hpp"
 #include "runtime/os.hpp"
 #include "waitBarrier_linux.hpp"
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#define FUTEX_WAIT_PRIVATE 0
+#define FUTEX_WAKE_PRIVATE 1
+#else
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#endif
 
 #define check_with_errno(check_type, cond, msg)                             \
   do {                                                                      \
@@ -46,7 +52,20 @@
 #endif
 
 static int futex(volatile int *addr, int futex_op, int op_arg) {
+#ifdef __EMSCRIPTEN__
+  if (futex_op == FUTEX_WAIT_PRIVATE) {
+    int rc = emscripten_futex_wait((volatile void *)addr, (uint32_t)op_arg, -1.0);
+    if (rc == -EWOULDBLOCK) {
+      errno = EAGAIN;
+      return -1;
+    }
+    return rc;
+  } else {
+    return emscripten_futex_wake((volatile void *)addr, op_arg);
+  }
+#else
   return syscall(SYS_futex, addr, futex_op, op_arg, nullptr, nullptr, 0);
+#endif
 }
 
 void LinuxWaitBarrier::arm(int barrier_tag) {

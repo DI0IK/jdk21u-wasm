@@ -48,6 +48,8 @@
 
 #include "entry_zero.hpp"
 #include "stack_zero.inline.hpp"
+#include "wasm_jit/wasmCompileBroker.hpp"
+#include "wasm_jit/wasmJit.hpp"
 
 void ZeroInterpreter::initialize_stub() {
   if (_code != nullptr) return;
@@ -68,6 +70,7 @@ void ZeroInterpreter::initialize_code() {
     ZeroInterpreterGenerator g;
     if (PrintInterpreter) print();
   }
+  WasmJit::initialize();
 }
 
 void ZeroInterpreter::invoke_method(Method* method, address entry_point, TRAPS) {
@@ -101,6 +104,24 @@ InterpreterCodelet* ZeroInterpreter::codelet_containing(address pc) {
 
 int ZeroInterpreter::normal_entry(Method* method, intptr_t UNUSED, TRAPS) {
   JavaThread *thread = THREAD;
+
+  if (!DisableWasmJit) {
+    int32_t jit_id = Atomic::load_acquire(&method->_wasm_jit_entry);
+    if (jit_id != 0) {
+      int32_t table_idx = WasmJit::resolve_entry_for_current_thread(jit_id);
+      if (table_idx != 0) {
+        typedef void (*WasmJitEntryFn)(JavaThread*, Method*, intptr_t*);
+        WasmJitEntryFn fn = reinterpret_cast<WasmJitEntryFn>(table_idx);
+        fn(THREAD, method, THREAD->zero_stack()->sp());
+        return 0;
+      }
+    }
+    if (Atomic::load_acquire(&method->_wasm_compile_state) == WASM_STATE_UNCOMPILED) {
+      if (++method->_wasm_invocation_count >= WasmCompileThreshold) {
+        WasmCompileBroker::enqueue(method);
+      }
+    }
+  }
 
   // Allocate and initialize our frame.
   InterpreterFrame *frame = InterpreterFrame::build(method, CHECK_0);
@@ -383,7 +404,10 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
     goto unlock_unwind_and_return;
 
   void **arguments;
-  void *mirror; {
+  void *mirror;
+  alignas(8) uint64_t aligned64[32];
+  {
+    int aligned64_idx = 0;
     arguments =
       (void **) stack->alloc(handler->argument_count() * sizeof(void **));
     void **dst = arguments;
@@ -416,7 +440,13 @@ int ZeroInterpreter::native_entry(Method* method, intptr_t UNUSED, TRAPS) {
       }
       else if (type->size == 8) {
         src--;
-        *(dst++) = src--;
+        void *p8 = src--;
+        if (aligned64_idx < 32) {
+          memcpy(&aligned64[aligned64_idx], p8, 8);
+          *(dst++) = &aligned64[aligned64_idx++];
+        } else {
+          *(dst++) = p8;
+        }
       }
       else {
         ShouldNotReachHere();

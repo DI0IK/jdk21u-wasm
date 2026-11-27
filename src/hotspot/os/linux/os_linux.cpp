@@ -96,6 +96,9 @@
 # include <fenv.h>
 # include <dirent.h>
 # include <dlfcn.h>
+#ifdef __EMSCRIPTEN__
+# define dlvsym(h, n, v) dlsym(h, n)
+#endif
 # include <stdio.h>
 # include <unistd.h>
 # include <sys/resource.h>
@@ -403,6 +406,7 @@ bool os::Linux::get_tick_information(CPUPerfTicks* pticks, int which_logical_cpu
   return true;
 }
 
+#ifndef __EMSCRIPTEN__
 #ifndef SYS_gettid
 // i386: 224, ia64: 1105, amd64: 186, sparc: 143
   #ifdef __ia64__
@@ -423,6 +427,7 @@ bool os::Linux::get_tick_information(CPUPerfTicks* pticks, int which_logical_cpu
     #endif
   #endif
 #endif
+#endif
 
 
 // pid_t gettid()
@@ -430,9 +435,13 @@ bool os::Linux::get_tick_information(CPUPerfTicks* pticks, int which_logical_cpu
 // Returns the kernel thread id of the currently running thread. Kernel
 // thread id is used to access /proc.
 pid_t os::Linux::gettid() {
+#ifdef __EMSCRIPTEN__
+  return (pid_t)(uintptr_t)pthread_self();
+#else
   int rslt = syscall(SYS_gettid);
   assert(rslt != -1, "must be."); // old linuxthreads implementation?
   return (pid_t)rslt;
+#endif
 }
 
 // Returns the amount of swap currently configured, in bytes.
@@ -525,6 +534,20 @@ void os::init_system_properties_values() {
 
   // sysclasspath, java_home, dll_dir
   {
+#ifdef __EMSCRIPTEN__
+    const char* wasm_jh = ::getenv("WASM_JAVA_HOME");
+    if (wasm_jh != nullptr) {
+      snprintf(buf, bufsize, "%s/lib", wasm_jh);
+      Arguments::set_dll_dir(buf);
+      Arguments::set_java_home(wasm_jh);
+    } else {
+      Arguments::set_dll_dir("/jdk/lib");
+      Arguments::set_java_home("/jdk");
+    }
+    if (!set_boot_path('/', ':')) {
+      vm_exit_during_initialization("Failed setting boot class path.", nullptr);
+    }
+#else
     char *pslash;
     os::jvm_path(buf, bufsize);
 
@@ -550,6 +573,7 @@ void os::init_system_properties_values() {
     if (!set_boot_path('/', ':')) {
       vm_exit_during_initialization("Failed setting boot class path.", nullptr);
     }
+#endif
   }
 
   // Where to look for native libraries.
@@ -1564,6 +1588,10 @@ class VM_LinuxDllLoad: public VM_Operation {
 };
 
 void * os::dll_load(const char *filename, char *ebuf, int ebuflen) {
+#ifdef __EMSCRIPTEN__
+  (void)filename; (void)ebuf; (void)ebuflen;
+  return (void*)0x1;
+#else
   void * result = nullptr;
   bool load_attempted = false;
 
@@ -1756,6 +1784,8 @@ void * os::dll_load(const char *filename, char *ebuf, int ebuflen) {
   static  Elf32_Half running_arch_code=EM_RISCV;
 #elif  (defined LOONGARCH64)
   static  Elf32_Half running_arch_code=EM_LOONGARCH;
+#elif  (defined __EMSCRIPTEN__)
+  static  Elf32_Half running_arch_code=EM_NONE;
 #else
     #error Method os::dll_load requires that one of following is defined:\
         AARCH64, ALPHA, ARM, AMD64, IA32, IA64, LOONGARCH64, M68K, MIPS, MIPSEL, PARISC, __powerpc__, __powerpc64__, RISCV, S390, SH, __sparc
@@ -1869,6 +1899,7 @@ void * os::Linux::dlopen_helper(const char *filename, char *ebuf,
 #endif // IA32
   }
   return result;
+#endif
 }
 
 void * os::Linux::dll_load_in_vmthread(const char *filename, char *ebuf,
@@ -2932,6 +2963,11 @@ static void warn_fail_commit_memory(char* addr, size_t size,
 //       left at the time of mmap(). This could be a potential
 //       problem.
 int os::Linux::commit_memory_impl(char* addr, size_t size, bool exec) {
+#ifdef __EMSCRIPTEN__
+  (void)exec;
+  memset(addr, 0, size);
+  return 0;
+#else
   int prot = exec ? PROT_READ|PROT_WRITE|PROT_EXEC : PROT_READ|PROT_WRITE;
   uintptr_t res = (uintptr_t) ::mmap(addr, size, prot,
                                      MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0);
@@ -2950,6 +2986,7 @@ int os::Linux::commit_memory_impl(char* addr, size_t size, bool exec) {
   }
 
   return err;
+#endif
 }
 
 bool os::pd_commit_memory(char* addr, size_t size, bool exec) {
@@ -3197,6 +3234,11 @@ void os::Linux::sched_getcpu_init() {
   set_sched_getcpu(CAST_TO_FN_PTR(sched_getcpu_func_t,
                                   dlsym(RTLD_DEFAULT, "sched_getcpu")));
 
+#ifdef __EMSCRIPTEN__
+  // Emscripten has no getcpu(2) syscall; always report CPU 0.
+  set_sched_getcpu(CAST_TO_FN_PTR(sched_getcpu_func_t,
+                                  (void*)+[]() -> int { return 0; }));
+#else
   // If it's not, try a direct syscall.
   if (sched_getcpu() == -1) {
     set_sched_getcpu(CAST_TO_FN_PTR(sched_getcpu_func_t,
@@ -3206,6 +3248,7 @@ void os::Linux::sched_getcpu_init() {
   if (sched_getcpu() == -1) {
     vm_exit_during_initialization("getcpu(2) system call not supported by kernel");
   }
+#endif
 }
 
 // Something to do with the numa-aware allocator needs these symbols

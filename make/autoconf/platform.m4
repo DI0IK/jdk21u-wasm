@@ -186,6 +186,12 @@ AC_DEFUN([PLATFORM_EXTRACT_VARS_FROM_CPU],
       VAR_CPU_BITS=64
       VAR_CPU_ENDIAN=big
       ;;
+    wasm32)
+      VAR_CPU=wasm32
+      VAR_CPU_ARCH=zero
+      VAR_CPU_BITS=32
+      VAR_CPU_ENDIAN=little
+      ;;
     *)
       AC_MSG_ERROR([unsupported cpu $1])
       ;;
@@ -198,7 +204,7 @@ AC_DEFUN([PLATFORM_EXTRACT_VARS_FROM_CPU],
 AC_DEFUN([PLATFORM_EXTRACT_VARS_FROM_OS],
 [
   case "$1" in
-    *linux*)
+    *linux* | *emscripten*)
       VAR_OS=linux
       VAR_OS_TYPE=unix
       ;;

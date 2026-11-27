@@ -104,6 +104,13 @@ class Method : public Metadata {
   CompiledMethod* volatile _code;                       // Points to the corresponding piece of native code
   volatile address           _from_interpreted_entry; // Cache of _code ? _adapter->i2c_entry() : _i2i_entry
 
+ public:
+  volatile int32_t _wasm_jit_entry;        // __indirect_function_table index (0 = not compiled)
+  volatile int32_t _wasm_compile_state;    // 0=UNCOMPILED, 1=QUEUED, 2=COMPILED, 3=EXCLUDED
+  int32_t          _wasm_invocation_count; // Profiling counter
+  static ByteSize wasm_jit_entry_offset() { return byte_offset_of(Method, _wasm_jit_entry); }
+ private:
+
   // Constructor
   Method(ConstMethod* xconst, AccessFlags access_flags, Symbol* name);
  public:

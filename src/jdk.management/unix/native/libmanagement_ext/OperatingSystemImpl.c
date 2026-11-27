@@ -63,7 +63,7 @@
 
 static jlong page_size = 0;
 
-#if defined(_ALLBSD_SOURCE) || defined(_AIX)
+#if defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(__EMSCRIPTEN__)
 #define MB      (1024UL * 1024UL)
 #else
 
@@ -129,7 +129,7 @@ Java_com_sun_management_internal_OperatingSystemImpl_initialize0
 }
 
 // Linux-specific implementation is in UnixOperatingSystem.c
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(__EMSCRIPTEN__)
 JNIEXPORT jlong JNICALL
 Java_com_sun_management_internal_OperatingSystemImpl_getCommittedVirtualMemorySize0
   (JNIEnv *env, jobject mbean)

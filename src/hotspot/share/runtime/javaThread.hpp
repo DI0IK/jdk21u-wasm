@@ -242,6 +242,14 @@ class JavaThread: public Thread {
   SafepointMechanism::ThreadData _poll_data;
   ThreadSafepointState*          _safepoint_state;              // Holds information about a thread during a safepoint
   address                        _saved_exception_pc;           // Saved pc of instruction where last implicit exception happened
+
+ public:
+  static const int WASM_OOP_STACK_CAPACITY = 8192;
+  oop* _wasm_oop_stack_base;
+  oop* _wasm_oop_sp;
+  oop* _wasm_oop_stack_end;
+  static ByteSize wasm_oop_sp_offset() { return byte_offset_of(JavaThread, _wasm_oop_sp); }
+ private:
   NOT_PRODUCT(bool               _requires_cross_modify_fence;) // State used by VerifyCrossModifyFence
 #ifdef ASSERT
   // Debug support for checking if code allows safepoints or not.

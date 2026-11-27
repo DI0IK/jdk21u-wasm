@@ -43,7 +43,9 @@ void* getProcessHandle() {
     if (procHandle != NULL) {
         return procHandle;
     }
-#ifdef __APPLE__
+#ifdef __EMSCRIPTEN__
+    procHandle = (void*)0x1;
+#elif defined(__APPLE__)
     procHandle = (void*)dlopen(NULL, RTLD_FIRST);
 #else
     procHandle = (void*)dlopen(NULL, RTLD_LAZY);
