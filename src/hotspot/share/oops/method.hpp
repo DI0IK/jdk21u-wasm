@@ -108,6 +108,7 @@ class Method : public Metadata {
   volatile int32_t _wasm_jit_entry;        // __indirect_function_table index (0 = not compiled)
   volatile int32_t _wasm_compile_state;    // 0=UNCOMPILED, 1=QUEUED, 2=COMPILED, 3=EXCLUDED
   int32_t          _wasm_invocation_count; // Profiling counter
+  int32_t          _wasm_retry_count;      // Retries after unresolved CP bailouts
   static ByteSize wasm_jit_entry_offset() { return byte_offset_of(Method, _wasm_jit_entry); }
  private:
 

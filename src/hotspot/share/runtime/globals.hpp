@@ -591,7 +591,7 @@ const int ObjectAlignmentInBytes = 8;
   product(bool, DisableWasmJit, false,                                      \
           "Disable Wasm JIT compilation and execution")                     \
                                                                             \
-  product(intx, WasmCompileThreshold, 200,                                  \
+  product(intx, WasmCompileThreshold, 50,                                   \
           "Invocation count threshold for Wasm JIT compilation")            \
           range(1, max_jint)                                                \
                                                                             \

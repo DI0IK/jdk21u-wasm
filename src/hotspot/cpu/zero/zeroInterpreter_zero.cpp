@@ -110,16 +110,23 @@ int ZeroInterpreter::normal_entry(Method* method, intptr_t UNUSED, TRAPS) {
     if (jit_id != 0) {
       int32_t table_idx = WasmJit::resolve_entry_for_current_thread(jit_id);
       if (table_idx != 0) {
+        if (TraceWasmJit) WasmJit::record_invocation_compiled();
         typedef void (*WasmJitEntryFn)(JavaThread*, Method*, intptr_t*);
         WasmJitEntryFn fn = reinterpret_cast<WasmJitEntryFn>(table_idx);
         fn(THREAD, method, THREAD->zero_stack()->sp());
         return 0;
       }
     }
-    if (Atomic::load_acquire(&method->_wasm_compile_state) == WASM_STATE_UNCOMPILED) {
+    int32_t cstate = Atomic::load_acquire(&method->_wasm_compile_state);
+    if (cstate == WASM_STATE_UNCOMPILED) {
+      if (TraceWasmJit) WasmJit::record_invocation_uncompiled();
       if (++method->_wasm_invocation_count >= WasmCompileThreshold) {
         WasmCompileBroker::enqueue(method);
       }
+    } else if (cstate == WASM_STATE_EXCLUDED) {
+      if (TraceWasmJit) WasmJit::record_invocation_excluded();
+    } else {
+      if (TraceWasmJit) WasmJit::record_invocation_uncompiled();
     }
   }
 

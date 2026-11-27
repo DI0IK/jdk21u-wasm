@@ -38,6 +38,7 @@ class WasmCodegen {
 
   uint32_t alloc_local(WasmValType type);
   uint32_t jvm_local(uint16_t idx, WasmValType type);
+  uint32_t jvm_oop_local(uint16_t idx);
   uint32_t stack_local(uint16_t slot, WasmValType type);
 
   void emit_prologue();

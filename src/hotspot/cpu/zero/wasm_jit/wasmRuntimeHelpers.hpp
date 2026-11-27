@@ -38,6 +38,8 @@ extern "C" {
   void     wasm_athrow(JavaThread* thread, oopDesc* exc);
   void     wasm_monitorenter(JavaThread* thread, oopDesc* obj);
   void     wasm_monitorexit(JavaThread* thread, oopDesc* obj);
+  float    wasm_frem(float a, float b);
+  double   wasm_drem(double a, double b);
 }
 
 class WasmRuntimeHelpers {
@@ -61,6 +63,8 @@ class WasmRuntimeHelpers {
   static int32_t athrow_idx();
   static int32_t monitorenter_idx();
   static int32_t monitorexit_idx();
+  static int32_t frem_idx();
+  static int32_t drem_idx();
 
   static uintptr_t card_table_base();
   static uint32_t  card_shift();

@@ -24,6 +24,12 @@ class WasmJit : public AllStatic {
   static bool compile_method(Method* method);
   static int32_t compile_batch(Method** methods, int32_t count);
   static int32_t resolve_entry_for_current_thread(int32_t jit_id);
+
+  static void record_exclusion_method_props();
+  static void record_invocation_compiled();
+  static void record_invocation_excluded();
+  static void record_invocation_uncompiled();
+  static void print_telemetry();
 };
 
 #endif // CPU_ZERO_WASM_JIT_WASMJIT_HPP

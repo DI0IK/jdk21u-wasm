@@ -1,6 +1,9 @@
 #include "precompiled.hpp"
+#include "interpreter/bytecodes.hpp"
+#include "memory/universe.hpp"
 #include "oops/constantPool.inline.hpp"
 #include "oops/method.inline.hpp"
+#include "oops/objArrayOop.inline.hpp"
 #include "runtime/os.hpp"
 #include "runtime/signature.hpp"
 #include "wasm_jit/wasmIR.hpp"
@@ -22,11 +25,11 @@ static inline int32_t read_s32(const uint8_t* p) {
 
 bool WasmMethodIR::is_phase2_supported_method(Method* method) {
   if (method == nullptr) return false;
-  if (method->is_native() || method->is_abstract()) return false;
+  if (method->is_native() || method->is_abstract() || method->is_synchronized()) return false;
   if (method->code_size() <= 0 || method->code_size() > 65535) return false;
   if (method->size_of_parameters() > 64 || method->max_locals() > 256 || method->max_stack() > 256) return false;
-  // Bail out on @PolymorphicSignature / MethodHandle intrinsics
-  if (method->is_method_handle_intrinsic()) return false;
+  // Bail out on @PolymorphicSignature / MethodHandle intrinsics and @CallerSensitive (stack-walking)
+  if (method->is_method_handle_intrinsic() || method->caller_sensitive()) return false;
   return true;
 }
 
@@ -40,7 +43,9 @@ WasmMethodIR::WasmMethodIR(Method* method)
     _num_blocks(0),
     _bci_to_block(nullptr),
     _local_is_oop(nullptr),
-    _has_oops(false) {}
+    _has_oops(false),
+    _fail_reason(WASM_IR_OK),
+    _fail_opcode(0) {}
 
 WasmMethodIR::~WasmMethodIR() {
   if (_blocks != nullptr) {
@@ -61,9 +66,10 @@ WasmMethodIR::~WasmMethodIR() {
   }
 }
 
-static uint32_t decode_insn_len(const uint8_t* code, uint32_t code_len, uint32_t bci, bool& out_supported) {
+static uint32_t decode_insn_len(const uint8_t* code, uint32_t code_len, uint32_t bci, bool& out_supported, uint8_t* out_op = nullptr) {
   out_supported = true;
-  uint8_t op = code[bci];
+  uint8_t op = wasm_read_normalized_opcode(code, bci);
+  if (out_op != nullptr) *out_op = op;
   switch (op) {
     // 1-byte opcodes
     case 0x00: // nop
@@ -92,7 +98,7 @@ static uint32_t decode_insn_len(const uint8_t* code, uint32_t code_len, uint32_t
     case 0x64: case 0x65: case 0x66: case 0x67: // sub
     case 0x68: case 0x69: case 0x6A: case 0x6B: // mul
     case 0x6C: case 0x6D: case 0x6E: case 0x6F: // div
-    case 0x70: case 0x71: // irem, lrem (frem/drem unsupported in Phase 2)
+    case 0x70: case 0x71: case 0x72: case 0x73: // irem, lrem, frem, drem
     case 0x74: case 0x75: case 0x76: case 0x77: // neg
     case 0x78: case 0x79: case 0x7A: case 0x7B: case 0x7C: case 0x7D: // shifts
     case 0x7E: case 0x7F: case 0x80: case 0x81: case 0x82: case 0x83: // bitwise
@@ -105,7 +111,6 @@ static uint32_t decode_insn_len(const uint8_t* code, uint32_t code_len, uint32_t
     case 0xAC: case 0xAD: case 0xAE: case 0xAF: case 0xB0: case 0xB1: // *return
     case 0xBE: // arraylength
     case 0xBF: // athrow
-    case 0xC2: case 0xC3: // monitorenter, monitorexit
       return 1;
 
     // 2-byte opcodes
@@ -114,11 +119,13 @@ static uint32_t decode_insn_len(const uint8_t* code, uint32_t code_len, uint32_t
     case 0x15: case 0x16: case 0x17: case 0x18: case 0x19: // *load
     case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A: // *store
     case 0xBC: // newarray
+    case Bytecodes::_fast_aldc:
       return 2;
 
     // 3-byte opcodes
     case 0x11: // sipush
     case 0x13: case 0x14: // ldc_w, ldc2_w
+    case Bytecodes::_fast_aldc_w:
     case 0x84: // iinc
     case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: // if*
     case 0x9F: case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: // if_icmp*
@@ -186,6 +193,7 @@ bool WasmMethodIR::discover_blocks() {
   if (!is_leader || !is_valid_bci || !_bci_to_block) {
     if (is_leader) os::free(is_leader);
     if (is_valid_bci) os::free(is_valid_bci);
+    _fail_reason = WASM_IR_FAIL_OOM;
     return false;
   }
   memset(is_leader, 0, _code_len);
@@ -199,65 +207,125 @@ bool WasmMethodIR::discover_blocks() {
   while (bci < _code_len) {
     is_valid_bci[bci] = 1;
     bool supported = false;
-    uint32_t len = decode_insn_len(_code, _code_len, bci, supported);
+    uint8_t op = 0;
+    uint32_t len = decode_insn_len(_code, _code_len, bci, supported, &op);
     if (!supported || len == 0 || bci + len > _code_len) {
+      _fail_reason = supported ? WASM_IR_FAIL_INVALID_BYTECODE : WASM_IR_FAIL_UNSUPPORTED_OPCODE;
+      _fail_opcode = op;
       os::free(is_leader);
       os::free(is_valid_bci);
       return false;
     }
-
-    uint8_t op = _code[bci];
     // Validate ldc / ldc_w / ldc2_w constant pool tags
     if (op == 0x12 || op == 0x13) {
       uint16_t idx = (op == 0x12) ? _code[bci + 1] : read_u16(_code + bci + 1);
       if (idx >= (uint16_t)cp->length()) {
+        _fail_reason = WASM_IR_FAIL_INVALID_BYTECODE;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
       constantTag tag = cp->tag_at(idx);
-      if (!tag.is_int() && !tag.is_float()) {
+      if (tag.is_int() || tag.is_float() || tag.is_klass()) {
+        // supported
+      } else if (tag.is_string()) {
+        int obj_idx = cp->cp_to_object_index(idx);
+        objArrayOop rr = cp->resolved_references();
+        if (rr == nullptr || obj_idx < 0 || obj_idx >= rr->length() ||
+            rr->obj_at(obj_idx) == nullptr || rr->obj_at(obj_idx) == Universe::the_null_sentinel()) {
+          _fail_reason = WASM_IR_FAIL_UNRESOLVED_KLASS;
+          _fail_opcode = op;
+          os::free(is_leader); os::free(is_valid_bci); return false;
+        }
+      } else if (tag.is_unresolved_klass() || tag.is_klass_index()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_KLASS;
+        _fail_opcode = op;
+        os::free(is_leader); os::free(is_valid_bci); return false;
+      } else {
+        if (tag.is_dynamic_constant()) _fail_reason = WASM_IR_FAIL_LDC_DYNAMIC;
+        else _fail_reason = WASM_IR_FAIL_LDC_OTHER;
+        _fail_opcode = op;
+        os::free(is_leader); os::free(is_valid_bci); return false;
+      }
+    } else if (op == Bytecodes::_fast_aldc || op == Bytecodes::_fast_aldc_w) {
+      uint16_t obj_idx = (op == Bytecodes::_fast_aldc) ? _code[bci + 1] : Bytes::get_native_u2((address)(_code + bci + 1));
+      objArrayOop rr = cp->resolved_references();
+      if (rr == nullptr || obj_idx >= (uint16_t)rr->length() ||
+          rr->obj_at(obj_idx) == nullptr || rr->obj_at(obj_idx) == Universe::the_null_sentinel()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_KLASS;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
     } else if (op == 0x14) {
       uint16_t idx = read_u16(_code + bci + 1);
       if (idx >= (uint16_t)cp->length()) {
+        _fail_reason = WASM_IR_FAIL_INVALID_BYTECODE;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
       constantTag tag = cp->tag_at(idx);
       if (!tag.is_long() && !tag.is_double()) {
+        if (tag.is_dynamic_constant()) _fail_reason = WASM_IR_FAIL_LDC_DYNAMIC;
+        else _fail_reason = WASM_IR_FAIL_LDC_OTHER;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
     } else if (op >= 0xB2 && op <= 0xB5) {
       // getstatic/putstatic/getfield/putfield: must be resolved in ConstantPoolCache
       uint16_t cache_idx = Bytes::get_native_u2((address)(_code + bci + 1));
       if (!cp->cache() || cache_idx >= (uint16_t)cp->cache()->length()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_FIELD;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
       ConstantPoolCacheEntry* ce = cp->cache()->entry_at(cache_idx);
       if (!ce->is_resolved((Bytecodes::Code)op)) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_FIELD;
+        _fail_opcode = op;
+        os::free(is_leader); os::free(is_valid_bci); return false;
+      }
+      if (ce->is_volatile()) {
+        _fail_reason = WASM_IR_FAIL_UNSUPPORTED_OPCODE;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
     } else if (op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1) {
       // new/anewarray/checkcast/instanceof: Klass must be resolved in CP
       uint16_t idx = read_u16(_code + bci + 1);
       if (idx >= (uint16_t)cp->length() || !cp->tag_at(idx).is_klass()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_KLASS;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
       if (op == 0xBB && !cp->resolved_klass_at(idx)->is_instance_klass()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_KLASS;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
     } else if (op >= 0xB6 && op <= 0xB9) {
       uint16_t cache_idx = Bytes::get_native_u2((address)(_code + bci + 1));
       if (!cp->cache() || cache_idx >= (uint16_t)cp->cache()->length()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_INVOKE;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
       ConstantPoolCacheEntry* ce = cp->cache()->entry_at(cache_idx);
       if (!ce->is_resolved((Bytecodes::Code)op)) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_INVOKE;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
+      }
+      if (op == 0xB8 || op == 0xB7 || ce->is_vfinal()) {
+        Method* target = ce->is_vfinal() ? ce->f2_as_vfinal_method() : ce->f1_as_method();
+        if (target == nullptr || target->is_method_handle_intrinsic()) {
+          _fail_reason = WASM_IR_FAIL_UNSUPPORTED_OPCODE;
+          _fail_opcode = op;
+          os::free(is_leader); os::free(is_valid_bci); return false;
+        }
       }
     } else if (op == 0xBA) {
       int raw_idx = Bytes::get_native_u4((address)(_code + bci + 1));
       u4 indy_idx = cp->decode_invokedynamic_index(raw_idx);
       if (!cp->cache() || indy_idx >= (u4)cp->cache()->resolved_indy_entries_length()) {
+        _fail_reason = WASM_IR_FAIL_UNRESOLVED_INDY;
+        _fail_opcode = op;
         os::free(is_leader); os::free(is_valid_bci); return false;
       }
     }
@@ -498,11 +566,11 @@ bool WasmMethodIR::simulate_types() {
     uint32_t bci = blk.start_bci;
     while (bci < blk.end_bci) {
       bool supported = false;
-      uint32_t len = decode_insn_len(_code, _code_len, bci, supported);
+      uint8_t op = 0;
+      uint32_t len = decode_insn_len(_code, _code_len, bci, supported, &op);
       if (!supported) {
         os::free(worklist); os::free(in_worklist); os::free(stack); return false;
       }
-      uint8_t op = _code[bci];
       bool ok = true;
 
       switch (op) {
@@ -517,9 +585,16 @@ bool WasmMethodIR::simulate_types() {
         case 0x12: case 0x13: {
           uint16_t idx = (op == 0x12) ? _code[bci + 1] : read_u16(_code + bci + 1);
           constantTag tag = cp->tag_at(idx);
-          ok = push(tag.is_float() ? SLOT_FLOAT : SLOT_INT);
+          if (tag.is_float()) ok = push(SLOT_FLOAT);
+          else if (tag.is_string() || tag.is_klass()) { _has_oops = true; ok = push(SLOT_OOP); }
+          else ok = push(SLOT_INT);
           break;
         }
+        case Bytecodes::_fast_aldc:
+        case Bytecodes::_fast_aldc_w:
+          _has_oops = true;
+          ok = push(SLOT_OOP);
+          break;
         case 0x14: {
           uint16_t idx = read_u16(_code + bci + 1);
           constantTag tag = cp->tag_at(idx);
@@ -643,10 +718,10 @@ bool WasmMethodIR::simulate_types() {
         case 0x79: case 0x7B: case 0x7D:
           ok = (pop() == SLOT_INT) && pop2(SLOT_LONG) && push2(SLOT_LONG); break;
         // float binary ops
-        case 0x62: case 0x66: case 0x6A: case 0x6E:
+        case 0x62: case 0x66: case 0x6A: case 0x6E: case 0x72:
           ok = (pop() == SLOT_FLOAT) && (pop() == SLOT_FLOAT) && push(SLOT_FLOAT); break;
         // double binary ops
-        case 0x63: case 0x67: case 0x6B: case 0x6F:
+        case 0x63: case 0x67: case 0x6B: case 0x6F: case 0x73:
           ok = pop2(SLOT_DOUBLE) && pop2(SLOT_DOUBLE) && push2(SLOT_DOUBLE); break;
 
         case 0x74: ok = (pop() == SLOT_INT) && push(SLOT_INT); break;
@@ -963,7 +1038,13 @@ bool WasmMethodIR::simulate_types() {
 }
 
 bool WasmMethodIR::build() {
-  if (!discover_blocks()) return false;
-  if (!simulate_types()) return false;
+  if (!discover_blocks()) {
+    if (_fail_reason == WASM_IR_OK) _fail_reason = WASM_IR_FAIL_INVALID_BYTECODE;
+    return false;
+  }
+  if (!simulate_types()) {
+    _fail_reason = WASM_IR_FAIL_SIMULATE_TYPES;
+    return false;
+  }
   return true;
 }

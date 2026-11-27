@@ -105,6 +105,7 @@ void WasmCompileBroker::enqueue(Method* method) {
   }
 
   if (!WasmMethodIR::is_phase2_supported_method(method)) {
+    WasmJit::record_exclusion_method_props();
     Atomic::release_store(&method->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
     return;
   }

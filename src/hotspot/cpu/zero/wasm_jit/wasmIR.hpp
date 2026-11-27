@@ -1,8 +1,29 @@
 #ifndef CPU_ZERO_WASM_JIT_WASMIR_HPP
 #define CPU_ZERO_WASM_JIT_WASMIR_HPP
 
+#include "interpreter/bytecodes.hpp"
+#include "runtime/atomic.hpp"
 #include "wasm_jit/wasmBinaryEncoder.hpp"
 #include <stdint.h>
+
+inline uint8_t wasm_read_normalized_opcode(const uint8_t* code, uint32_t bci) {
+  Bytecodes::Code raw = (Bytecodes::Code)Atomic::load(&code[bci]);
+  if (raw < Bytecodes::number_of_java_codes) {
+    return (uint8_t)raw;
+  }
+  switch (raw) {
+    case Bytecodes::_fast_aldc:
+    case Bytecodes::_fast_aldc_w:
+    case Bytecodes::_return_register_finalizer:
+    case Bytecodes::_invokehandle:
+    case Bytecodes::_fast_linearswitch:
+    case Bytecodes::_fast_binaryswitch:
+    case Bytecodes::_shouldnotreachhere:
+      return (uint8_t)raw;
+    default:
+      return (uint8_t)Bytecodes::java_code(raw);
+  }
+}
 
 class Method;
 
@@ -38,6 +59,22 @@ struct WasmBasicBlock {
   bool          is_loop_header;
 };
 
+enum WasmIRFailReason : uint8_t {
+  WASM_IR_OK = 0,
+  WASM_IR_FAIL_UNSUPPORTED_OPCODE,
+  WASM_IR_FAIL_LDC_STRING,
+  WASM_IR_FAIL_LDC_CLASS,
+  WASM_IR_FAIL_LDC_DYNAMIC,
+  WASM_IR_FAIL_LDC_OTHER,
+  WASM_IR_FAIL_UNRESOLVED_FIELD,
+  WASM_IR_FAIL_UNRESOLVED_KLASS,
+  WASM_IR_FAIL_UNRESOLVED_INVOKE,
+  WASM_IR_FAIL_UNRESOLVED_INDY,
+  WASM_IR_FAIL_INVALID_BYTECODE,
+  WASM_IR_FAIL_SIMULATE_TYPES,
+  WASM_IR_FAIL_OOM
+};
+
 class WasmMethodIR {
  private:
   Method*         _method;
@@ -50,6 +87,8 @@ class WasmMethodIR {
   uint32_t*       _bci_to_block; // length _code_len, UINT32_MAX if not a block start
   bool*           _local_is_oop; // length _max_locals
   bool            _has_oops;
+  WasmIRFailReason _fail_reason;
+  uint8_t         _fail_opcode;
 
   bool discover_blocks();
   bool simulate_types();
@@ -77,6 +116,8 @@ class WasmMethodIR {
     return (idx < _max_locals && _local_is_oop != nullptr) ? _local_is_oop[idx] : false;
   }
   bool has_oops() const { return _has_oops; }
+  WasmIRFailReason fail_reason() const { return _fail_reason; }
+  uint8_t fail_opcode() const { return _fail_opcode; }
 
   static bool is_phase2_supported_method(Method* method);
 };

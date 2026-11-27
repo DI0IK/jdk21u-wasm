@@ -123,6 +123,7 @@ Method::Method(ConstMethod* xconst, AccessFlags access_flags, Symbol* name) {
   _wasm_jit_entry = 0;
   _wasm_compile_state = 0;
   _wasm_invocation_count = 0;
+  _wasm_retry_count = 0;
 }
 
 // Release Method*.  The nmethod will be gone when we get here because

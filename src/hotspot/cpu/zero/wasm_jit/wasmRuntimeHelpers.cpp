@@ -23,6 +23,7 @@
 #include "wasm_jit/wasmJit.hpp"
 #include "wasm_jit/wasmRuntimeHelpers.hpp"
 
+#include <math.h>
 #include <stdio.h>
 
 struct WasmJavaFrameAnchor {
@@ -288,6 +289,14 @@ extern "C" void wasm_monitorexit(JavaThread* thread, oopDesc* obj) {
   }
 }
 
+extern "C" float wasm_frem(float a, float b) {
+  return fmodf(a, b);
+}
+
+extern "C" double wasm_drem(double a, double b) {
+  return fmod(a, b);
+}
+
 int32_t WasmRuntimeHelpers::throw_npe_idx()               { return (int32_t)(uintptr_t)&wasm_throw_npe; }
 int32_t WasmRuntimeHelpers::throw_aioobe_idx()            { return (int32_t)(uintptr_t)&wasm_throw_aioobe; }
 int32_t WasmRuntimeHelpers::aastore_check_idx()           { return (int32_t)(uintptr_t)&wasm_aastore_check; }
@@ -307,6 +316,8 @@ int32_t WasmRuntimeHelpers::clear_pending_exception_idx() { return (int32_t)(uin
 int32_t WasmRuntimeHelpers::athrow_idx()                  { return (int32_t)(uintptr_t)&wasm_athrow; }
 int32_t WasmRuntimeHelpers::monitorenter_idx()            { return (int32_t)(uintptr_t)&wasm_monitorenter; }
 int32_t WasmRuntimeHelpers::monitorexit_idx()             { return (int32_t)(uintptr_t)&wasm_monitorexit; }
+int32_t WasmRuntimeHelpers::frem_idx()                    { return (int32_t)(uintptr_t)&wasm_frem; }
+int32_t WasmRuntimeHelpers::drem_idx()                    { return (int32_t)(uintptr_t)&wasm_drem; }
 
 uintptr_t WasmRuntimeHelpers::card_table_base() {
   BarrierSet* bs = BarrierSet::barrier_set();

@@ -32,9 +32,130 @@ struct WasmJitSlot {
   int32_t            export_idx;
 };
 
-static const int32_t MAX_JIT_MODULES = 16384;
+static const int32_t MAX_JIT_MODULES = 131072;
 static WasmJitSlot g_jit_slots[MAX_JIT_MODULES];
 static volatile int32_t g_next_jit_id = 1; // 1-based; 0 = not compiled
+
+struct WasmJitTelemetry {
+  volatile int32_t compiled_total;
+  volatile int32_t excl_method_props;
+  volatile int32_t excl_ldc_string;
+  volatile int32_t excl_ldc_class;
+  volatile int32_t excl_ldc_dynamic;
+  volatile int32_t excl_ldc_other;
+  volatile int32_t excl_unresolved_field;
+  volatile int32_t excl_unresolved_klass;
+  volatile int32_t excl_unresolved_invoke;
+  volatile int32_t excl_unresolved_indy;
+  volatile int32_t excl_unsupported_opcode;
+  volatile int32_t excl_invalid_bytecode;
+  volatile int32_t excl_simulate_types;
+  volatile int32_t excl_codegen;
+  volatile int32_t excl_link_failed;
+  volatile int32_t excl_max_modules;
+  volatile int32_t excl_oom;
+  volatile int32_t opcode_counts[256];
+  volatile int64_t inv_compiled;
+  volatile int64_t inv_excluded;
+  volatile int64_t inv_uncompiled;
+  volatile int32_t batch_events;
+};
+static WasmJitTelemetry g_telemetry = {};
+
+void WasmJit::record_exclusion_method_props() { Atomic::inc(&g_telemetry.excl_method_props); }
+void WasmJit::record_invocation_compiled()    { Atomic::inc(&g_telemetry.inv_compiled); }
+void WasmJit::record_invocation_excluded()    { Atomic::inc(&g_telemetry.inv_excluded); }
+void WasmJit::record_invocation_uncompiled()  { Atomic::inc(&g_telemetry.inv_uncompiled); }
+
+static void record_ir_failure(WasmIRFailReason reason, uint8_t op) {
+  switch (reason) {
+    case WASM_IR_FAIL_LDC_STRING:        Atomic::inc(&g_telemetry.excl_ldc_string); break;
+    case WASM_IR_FAIL_LDC_CLASS:         Atomic::inc(&g_telemetry.excl_ldc_class); break;
+    case WASM_IR_FAIL_LDC_DYNAMIC:       Atomic::inc(&g_telemetry.excl_ldc_dynamic); break;
+    case WASM_IR_FAIL_LDC_OTHER:         Atomic::inc(&g_telemetry.excl_ldc_other); break;
+    case WASM_IR_FAIL_UNRESOLVED_FIELD:  Atomic::inc(&g_telemetry.excl_unresolved_field); break;
+    case WASM_IR_FAIL_UNRESOLVED_KLASS:  Atomic::inc(&g_telemetry.excl_unresolved_klass); break;
+    case WASM_IR_FAIL_UNRESOLVED_INVOKE: Atomic::inc(&g_telemetry.excl_unresolved_invoke); break;
+    case WASM_IR_FAIL_UNRESOLVED_INDY:   Atomic::inc(&g_telemetry.excl_unresolved_indy); break;
+    case WASM_IR_FAIL_UNSUPPORTED_OPCODE:
+      Atomic::inc(&g_telemetry.excl_unsupported_opcode);
+      Atomic::inc(&g_telemetry.opcode_counts[op]);
+      break;
+    case WASM_IR_FAIL_SIMULATE_TYPES:    Atomic::inc(&g_telemetry.excl_simulate_types); break;
+    case WASM_IR_FAIL_OOM:               Atomic::inc(&g_telemetry.excl_oom); break;
+    case WASM_IR_FAIL_INVALID_BYTECODE:
+    default:                             Atomic::inc(&g_telemetry.excl_invalid_bytecode); break;
+  }
+}
+
+void WasmJit::print_telemetry() {
+  int32_t compiled   = Atomic::load(&g_telemetry.compiled_total);
+  int32_t props      = Atomic::load(&g_telemetry.excl_method_props);
+  int32_t ldc_str    = Atomic::load(&g_telemetry.excl_ldc_string);
+  int32_t ldc_cls    = Atomic::load(&g_telemetry.excl_ldc_class);
+  int32_t ldc_dyn    = Atomic::load(&g_telemetry.excl_ldc_dynamic);
+  int32_t ldc_oth    = Atomic::load(&g_telemetry.excl_ldc_other);
+  int32_t unres_fld  = Atomic::load(&g_telemetry.excl_unresolved_field);
+  int32_t unres_kls  = Atomic::load(&g_telemetry.excl_unresolved_klass);
+  int32_t unres_inv  = Atomic::load(&g_telemetry.excl_unresolved_invoke);
+  int32_t unres_indy = Atomic::load(&g_telemetry.excl_unresolved_indy);
+  int32_t unsup_op   = Atomic::load(&g_telemetry.excl_unsupported_opcode);
+  int32_t inv_bc     = Atomic::load(&g_telemetry.excl_invalid_bytecode);
+  int32_t sim_types  = Atomic::load(&g_telemetry.excl_simulate_types);
+  int32_t codegen    = Atomic::load(&g_telemetry.excl_codegen);
+  int32_t link_fail  = Atomic::load(&g_telemetry.excl_link_failed);
+  int32_t max_mods   = Atomic::load(&g_telemetry.excl_max_modules);
+  int32_t oom        = Atomic::load(&g_telemetry.excl_oom);
+  int64_t inv_c      = Atomic::load(&g_telemetry.inv_compiled);
+  int64_t inv_e      = Atomic::load(&g_telemetry.inv_excluded);
+  int64_t inv_u      = Atomic::load(&g_telemetry.inv_uncompiled);
+
+  int32_t total_excl = props + ldc_str + ldc_cls + ldc_dyn + ldc_oth +
+                       unres_fld + unres_kls + unres_inv + unres_indy +
+                       unsup_op + inv_bc + sim_types + codegen + link_fail + max_mods + oom;
+
+  fprintf(stderr,
+          "[WasmJIT Telemetry] compiled=%d excluded=%d (slots_used=%d/%d)\n"
+          "  Exclusions: method_props=%d ldc(str=%d cls=%d dyn=%d oth=%d) "
+          "unresolved(field=%d klass=%d invoke=%d indy=%d)\n"
+          "  Exclusions: unsup_op=%d inv_bc=%d sim_types=%d codegen=%d link_fail=%d max_mods=%d oom=%d\n"
+          "  Invocations: compiled=%lld excluded=%lld uncompiled=%lld\n",
+          compiled, total_excl, Atomic::load(&g_next_jit_id) - 1, MAX_JIT_MODULES - 1,
+          props, ldc_str, ldc_cls, ldc_dyn, ldc_oth,
+          unres_fld, unres_kls, unres_inv, unres_indy,
+          unsup_op, inv_bc, sim_types, codegen, link_fail, max_mods, oom,
+          (long long)inv_c, (long long)inv_e, (long long)inv_u);
+
+  if (unsup_op > 0) {
+    int top_op[8];
+    int32_t top_cnt[8];
+    for (int i = 0; i < 8; i++) { top_op[i] = -1; top_cnt[i] = 0; }
+    for (int op = 0; op < 256; op++) {
+      int32_t c = Atomic::load(&g_telemetry.opcode_counts[op]);
+      if (c <= 0) continue;
+      for (int i = 0; i < 8; i++) {
+        if (c > top_cnt[i]) {
+          for (int j = 7; j > i; j--) { top_op[j] = top_op[j - 1]; top_cnt[j] = top_cnt[j - 1]; }
+          top_op[i] = op;
+          top_cnt[i] = c;
+          break;
+        }
+      }
+    }
+    fprintf(stderr, "  Top unsupported opcodes:");
+    for (int i = 0; i < 8 && top_op[i] >= 0; i++) {
+      fprintf(stderr, " 0x%02x=%d", top_op[i], top_cnt[i]);
+    }
+    fprintf(stderr, "\n");
+  }
+  fflush(stderr);
+}
+
+static void wasm_jit_atexit_telemetry() {
+  if (TraceWasmJit) {
+    WasmJit::print_telemetry();
+  }
+}
 
 // Per-pthread table index cache (each Emscripten pthread has its own wasmTable)
 static __thread int32_t* tls_table_indices = nullptr;
@@ -50,6 +171,9 @@ void WasmJit::initialize() {
 
   bool ok = run_self_test();
   guarantee(ok, "WasmJit Phase 1 startup self-test failed");
+  if (TraceWasmJit) {
+    atexit(wasm_jit_atexit_telemetry);
+  }
 }
 
 bool WasmJit::run_self_test() {
@@ -160,19 +284,33 @@ int32_t WasmJit::compile_batch(Method** methods, int32_t count) {
     Method* method = methods[i];
     if (method == nullptr) continue;
     if (!WasmMethodIR::is_phase2_supported_method(method)) {
+      record_exclusion_method_props();
       Atomic::release_store(&method->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
       continue;
     }
 
     WasmMethodIR ir(method);
     if (!ir.build()) {
-      Atomic::release_store(&method->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
+      WasmIRFailReason reason = ir.fail_reason();
+      bool is_unresolved = (reason == WASM_IR_FAIL_UNRESOLVED_FIELD ||
+                            reason == WASM_IR_FAIL_UNRESOLVED_KLASS ||
+                            reason == WASM_IR_FAIL_UNRESOLVED_INVOKE ||
+                            reason == WASM_IR_FAIL_UNRESOLVED_INDY);
+      if (is_unresolved && method->_wasm_retry_count < 5) {
+        method->_wasm_retry_count++;
+        method->_wasm_invocation_count = 0;
+        Atomic::release_store(&method->_wasm_compile_state, (int32_t)WASM_STATE_UNCOMPILED);
+      } else {
+        record_ir_failure(reason, ir.fail_opcode());
+        Atomic::release_store(&method->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
+      }
       continue;
     }
 
     WasmByteBuffer code;
     WasmCodegen cg(ir, code);
     if (!WasmCfgStructurer::emit_cfg(ir, cg, code)) {
+      Atomic::inc(&g_telemetry.excl_codegen);
       Atomic::release_store(&method->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
       continue;
     }
@@ -196,17 +334,23 @@ int32_t WasmJit::compile_batch(Method** methods, int32_t count) {
   static const WasmValType params1[1] = { WASM_TYPE_I32 };
   static const WasmValType params2[2] = { WASM_TYPE_I32, WASM_TYPE_I32 };
   static const WasmValType params5[5] = { WASM_TYPE_I32, WASM_TYPE_I32, WASM_TYPE_I32, WASM_TYPE_I32, WASM_TYPE_I32 };
+  static const WasmValType params_f2[2] = { WASM_TYPE_F32, WASM_TYPE_F32 };
+  static const WasmValType params_d2[2] = { WASM_TYPE_F64, WASM_TYPE_F64 };
   static const WasmValType res_i32[1] = { WASM_TYPE_I32 };
-  WasmFuncType func_types[7] = {
-    { params0, 3, nullptr, 0 }, // 0: (i32, i32, i32) -> ()
-    { params1, 1, nullptr, 0 }, // 1: (i32) -> ()
-    { params2, 2, nullptr, 0 }, // 2: (i32, i32) -> ()
-    { params2, 2, res_i32, 1 }, // 3: (i32, i32) -> i32
-    { params0, 3, res_i32, 1 }, // 4: (i32, i32, i32) -> i32
-    { params1, 1, res_i32, 1 }, // 5: (i32) -> i32
-    { params5, 5, nullptr, 0 }  // 6: (i32, i32, i32, i32, i32) -> ()
+  static const WasmValType res_f32[1] = { WASM_TYPE_F32 };
+  static const WasmValType res_d64[1] = { WASM_TYPE_F64 };
+  WasmFuncType func_types[9] = {
+    { params0,   3, nullptr, 0 }, // 0: (i32, i32, i32) -> ()
+    { params1,   1, nullptr, 0 }, // 1: (i32) -> ()
+    { params2,   2, nullptr, 0 }, // 2: (i32, i32) -> ()
+    { params2,   2, res_i32, 1 }, // 3: (i32, i32) -> i32
+    { params0,   3, res_i32, 1 }, // 4: (i32, i32, i32) -> i32
+    { params1,   1, res_i32, 1 }, // 5: (i32) -> i32
+    { params5,   5, nullptr, 0 }, // 6: (i32, i32, i32, i32, i32) -> ()
+    { params_f2, 2, res_f32, 1 }, // 7: (f32, f32) -> f32
+    { params_d2, 2, res_d64, 1 }  // 8: (f64, f64) -> f64
   };
-  enc.emit_type_section(func_types, 7);
+  enc.emit_type_section(func_types, 9);
   enc.emit_import_section(nullptr, 0);
   enc.emit_function_section(type_indices, (uint32_t)k);
   enc.emit_export_section(export_names, export_func_indices, (uint32_t)k);
@@ -235,12 +379,14 @@ int32_t WasmJit::compile_batch(Method** methods, int32_t count) {
     }
     ResourceMark rm;
     fprintf(stderr, "[WasmJIT] Link failed for %s\n", compiled_methods[0]->name_and_sig_as_C_string());
+    Atomic::inc(&g_telemetry.excl_link_failed);
     Atomic::release_store(&compiled_methods[0]->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
     return 0;
   }
 
   int32_t base_jit_id = Atomic::add(&g_next_jit_id, k) - k;
   if (base_jit_id <= 0 || base_jit_id + k > MAX_JIT_MODULES) {
+    Atomic::add(&g_telemetry.excl_max_modules, k);
     for (int32_t i = 0; i < k; i++) {
       Atomic::release_store(&compiled_methods[i]->_wasm_compile_state, (int32_t)WASM_STATE_EXCLUDED);
     }
@@ -272,6 +418,13 @@ int32_t WasmJit::compile_batch(Method** methods, int32_t count) {
       ResourceMark rm;
       tty->print_cr("[WasmJIT] Compiled %s (batch=%d, wasm=%zu bytes, jit_id=%d, idx=%d)",
                     compiled_methods[i]->name_and_sig_as_C_string(), k, enc.size(), jid, table_indices[i]);
+    }
+  }
+  Atomic::add(&g_telemetry.compiled_total, k);
+  if (TraceWasmJit) {
+    int32_t ev = Atomic::add(&g_telemetry.batch_events, 1, memory_order_relaxed);
+    if ((ev % 50) == 0) {
+      print_telemetry();
     }
   }
   return k;

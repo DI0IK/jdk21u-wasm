@@ -2,6 +2,7 @@
 #include "memory/universe.hpp"
 #include "oops/arrayOop.hpp"
 #include "oops/constantPool.inline.hpp"
+#include "oops/cpCache.hpp"
 #include "oops/instanceKlass.inline.hpp"
 #include "oops/klass.inline.hpp"
 #include "oops/markWord.hpp"
@@ -47,7 +48,7 @@ WasmCodegen::WasmCodegen(const WasmMethodIR& ir, WasmByteBuffer& out_code)
     _decls(nullptr),
     _num_decls(0),
     _cap_decls(0) {
-  size_t jl_cnt = (size_t)ir.max_locals() * 4;
+  size_t jl_cnt = (size_t)ir.max_locals() * 5;
   size_t sl_cnt = (size_t)(ir.max_stack() + 4) * 4;
   _jvm_locals = (uint32_t*)os::malloc(jl_cnt * sizeof(uint32_t), mtCompiler);
   _stack_locals = (uint32_t*)os::malloc(sl_cnt * sizeof(uint32_t), mtCompiler);
@@ -107,9 +108,17 @@ uint32_t WasmCodegen::alloc_local(WasmValType type) {
 }
 
 uint32_t WasmCodegen::jvm_local(uint16_t idx, WasmValType type) {
-  size_t pos = (size_t)idx * 4 + type_slot_index(type);
+  size_t pos = (size_t)idx * 5 + type_slot_index(type);
   if (_jvm_locals[pos] == UINT32_MAX) {
     _jvm_locals[pos] = alloc_local(type);
+  }
+  return _jvm_locals[pos];
+}
+
+uint32_t WasmCodegen::jvm_oop_local(uint16_t idx) {
+  size_t pos = (size_t)idx * 5 + 4;
+  if (_jvm_locals[pos] == UINT32_MAX) {
+    _jvm_locals[pos] = alloc_local(WASM_TYPE_I32);
   }
   return _jvm_locals[pos];
 }
@@ -144,7 +153,7 @@ void WasmCodegen::emit_prologue() {
     for (uint16_t k = 0; k < _ir.max_locals(); k++) {
       if (_oop_local_slot[k] != UINT32_MAX) {
         _code.write_u8(0x41); _code.write_s32_leb(0);
-        _code.write_u8(0x21); _code.write_u32_leb(jvm_local(k, WASM_TYPE_I32));
+        _code.write_u8(0x21); _code.write_u32_leb(jvm_oop_local(k));
       }
     }
   }
@@ -159,7 +168,7 @@ void WasmCodegen::emit_prologue() {
     uint32_t off = (uint32_t)((num_params - 1 - slot) * 4);
     _code.write_u8(0x20); _code.write_u32_leb(2); // local.get $args_ptr
     _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(off); // i32.load
-    _code.write_u8(0x21); _code.write_u32_leb(jvm_local(0, WASM_TYPE_I32));
+    _code.write_u8(0x21); _code.write_u32_leb(jvm_oop_local(0));
     slot++;
   }
 
@@ -187,7 +196,8 @@ void WasmCodegen::emit_prologue() {
       uint32_t off = (uint32_t)((num_params - 1 - slot) * 4);
       _code.write_u8(0x20); _code.write_u32_leb(2);
       _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(off); // i32.load
-      _code.write_u8(0x21); _code.write_u32_leb(jvm_local(slot, WASM_TYPE_I32));
+      uint32_t dst = (bt == T_OBJECT || bt == T_ARRAY) ? jvm_oop_local(slot) : jvm_local(slot, WASM_TYPE_I32);
+      _code.write_u8(0x21); _code.write_u32_leb(dst);
       slot += 1;
     }
   }
@@ -326,7 +336,7 @@ void WasmCodegen::emit_spill_oops(const WasmSlotType* stack, int32_t sp) {
   for (uint16_t k = 0; k < _ir.max_locals(); k++) {
     if (_oop_local_slot[k] != UINT32_MAX) {
       _code.write_u8(0x20); _code.write_u32_leb(_oop_sp_local);
-      _code.write_u8(0x20); _code.write_u32_leb(jvm_local(k, WASM_TYPE_I32));
+      _code.write_u8(0x20); _code.write_u32_leb(jvm_oop_local(k));
       _code.write_u8(0x36); _code.write_u32_leb(2); _code.write_u32_leb(_oop_local_slot[k] * 4);
     }
   }
@@ -351,7 +361,7 @@ void WasmCodegen::emit_reload_oops(const WasmSlotType* stack, int32_t sp) {
     if (_oop_local_slot[k] != UINT32_MAX) {
       _code.write_u8(0x20); _code.write_u32_leb(_oop_sp_local);
       _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(_oop_local_slot[k] * 4);
-      _code.write_u8(0x21); _code.write_u32_leb(jvm_local(k, WASM_TYPE_I32));
+      _code.write_u8(0x21); _code.write_u32_leb(jvm_oop_local(k));
     }
   }
   for (int32_t s = 0; s < sp; s++) {
@@ -597,7 +607,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
   };
 
   while (bci < blk.end_bci) {
-    uint8_t op = code[bci];
+    uint8_t op = wasm_read_normalized_opcode(code, bci);
     uint32_t len = 1;
 
     switch (op) {
@@ -638,11 +648,39 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
         if (tag.is_float()) {
           _code.write_u8(0x43); _code.write_f32(cp->float_at(idx));
           stack[sp++] = SLOT_FLOAT;
+        } else if (tag.is_klass()) {
+          Klass* k = cp->resolved_klass_at(idx);
+          _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)k);
+          _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb((uint32_t)in_bytes(Klass::java_mirror_offset()));
+          _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(0);
+          stack[sp++] = SLOT_OOP;
+        } else if (tag.is_string()) {
+          int obj_idx = cp->cp_to_object_index(idx);
+          uint32_t rr_off = (uint32_t)in_bytes(ConstantPoolCache::resolved_references_offset());
+          uint32_t elem_off = (uint32_t)(arrayOopDesc::base_offset_in_bytes(T_OBJECT) + obj_idx * sizeof(oop));
+          _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)cp->cache());
+          _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(rr_off);
+          _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(0);
+          _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(elem_off);
+          stack[sp++] = SLOT_OOP;
         } else {
           _code.write_u8(0x41); _code.write_s32_leb(cp->int_at(idx));
           stack[sp++] = SLOT_INT;
         }
         len = (op == 0x12) ? 2 : 3;
+        break;
+      }
+      case Bytecodes::_fast_aldc:
+      case Bytecodes::_fast_aldc_w: {
+        uint16_t obj_idx = (op == Bytecodes::_fast_aldc) ? code[bci + 1] : Bytes::get_native_u2((address)(code + bci + 1));
+        uint32_t rr_off = (uint32_t)in_bytes(ConstantPoolCache::resolved_references_offset());
+        uint32_t elem_off = (uint32_t)(arrayOopDesc::base_offset_in_bytes(T_OBJECT) + obj_idx * sizeof(oop));
+        _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)cp->cache());
+        _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(rr_off);
+        _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(0);
+        _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb(elem_off);
+        stack[sp++] = SLOT_OOP;
+        len = (op == Bytecodes::_fast_aldc) ? 2 : 3;
         break;
       }
       case 0x14: {
@@ -660,9 +698,14 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
       }
 
       // Loads
-      case 0x15: case 0x19:
+      case 0x15:
         _code.write_u8(0x20); _code.write_u32_leb(jvm_local(code[bci + 1], WASM_TYPE_I32));
-        stack[sp++] = (op == 0x19) ? SLOT_OOP : SLOT_INT;
+        stack[sp++] = SLOT_INT;
+        len = 2;
+        break;
+      case 0x19:
+        _code.write_u8(0x20); _code.write_u32_leb(jvm_oop_local(code[bci + 1]));
+        stack[sp++] = SLOT_OOP;
         len = 2;
         break;
       case 0x16:
@@ -697,7 +740,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
         stack[sp++] = SLOT_DOUBLE; stack[sp++] = SLOT_TOP;
         break;
       case 0x2A: case 0x2B: case 0x2C: case 0x2D:
-        _code.write_u8(0x20); _code.write_u32_leb(jvm_local(op - 0x2A, WASM_TYPE_I32));
+        _code.write_u8(0x20); _code.write_u32_leb(jvm_oop_local(op - 0x2A));
         stack[sp++] = SLOT_OOP;
         break;
 
@@ -712,8 +755,12 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
       case 0x35: emit_array_load(T_SHORT,  0x2E, 1, SLOT_INT,    false); break;
 
       // Stores
-      case 0x36: case 0x3A:
+      case 0x36:
         _code.write_u8(0x21); _code.write_u32_leb(jvm_local(code[bci + 1], WASM_TYPE_I32));
+        sp--; len = 2;
+        break;
+      case 0x3A:
+        _code.write_u8(0x21); _code.write_u32_leb(jvm_oop_local(code[bci + 1]));
         sp--; len = 2;
         break;
       case 0x37:
@@ -745,7 +792,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
         sp -= 2;
         break;
       case 0x4B: case 0x4C: case 0x4D: case 0x4E:
-        _code.write_u8(0x21); _code.write_u32_leb(jvm_local(op - 0x4B, WASM_TYPE_I32));
+        _code.write_u8(0x21); _code.write_u32_leb(jvm_oop_local(op - 0x4B));
         sp--;
         break;
 
@@ -755,33 +802,40 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
       case 0x51: emit_array_store(T_FLOAT,  0x38, 2, WASM_TYPE_F32, false); break;
       case 0x52: emit_array_store(T_DOUBLE, 0x39, 2, WASM_TYPE_F64, true);  break;
       case 0x53: { // aastore (arr, idx, val)
-        _code.write_u8(0x21); _code.write_u32_leb(_tmp_i32[2]); // val
-        _code.write_u8(0x21); _code.write_u32_leb(_tmp_i32[1]); // idx
-        _code.write_u8(0x21); _code.write_u32_leb(_tmp_i32[0]); // arr
-        emit_null_check(_tmp_i32[0], bci, dispatch_depth, is_single_block);
-        emit_bounds_check(_tmp_i32[0], _tmp_i32[1], bci, dispatch_depth, is_single_block);
-        // Type check via wasm_aastore_check($thread, arr, val)
-        emit_spill_oops(nullptr, 0);
+        int32_t old_sp = sp;
+        emit_spill_stack(stack, old_sp);
+        uint32_t arr_sl = stack_local((uint16_t)(old_sp - 3), WASM_TYPE_I32);
+        uint32_t idx_sl = stack_local((uint16_t)(old_sp - 2), WASM_TYPE_I32);
+        uint32_t val_sl = stack_local((uint16_t)(old_sp - 1), WASM_TYPE_I32);
+        emit_null_check(arr_sl, bci, dispatch_depth, is_single_block);
+        emit_bounds_check(arr_sl, idx_sl, bci, dispatch_depth, is_single_block);
+        // Type check via wasm_aastore_check($thread, arr, val) with full oop spill/reload
+        emit_spill_oops(stack, old_sp);
         _code.write_u8(0x20); _code.write_u32_leb(0); // $thread
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[2]);
+        _code.write_u8(0x20); _code.write_u32_leb(arr_sl);
+        _code.write_u8(0x20); _code.write_u32_leb(val_sl);
         _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::aastore_check_idx());
         _code.write_u8(0x11); _code.write_u32_leb(4); _code.write_u32_leb(0); // type 4: (i32,i32,i32)->i32
         _code.write_u8(0x45); // i32.eqz (0 => ArrayStoreException thrown)
         _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
         emit_exception_or_unwind(bci, dispatch_depth, is_single_block, 1);
         _code.write_u8(0x0B);
-        // Store val
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[1]);
+        emit_reload_oops(stack, old_sp);
+        // Compute exact element address &arr[idx] in _tmp_i32[0] for store + card barrier
+        _code.write_u8(0x20); _code.write_u32_leb(arr_sl);
+        _code.write_u8(0x20); _code.write_u32_leb(idx_sl);
         _code.write_u8(0x41); _code.write_s32_leb(2);
         _code.write_u8(0x74); // i32.shl
         _code.write_u8(0x6A); // i32.add
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[2]);
-        _code.write_u8(0x36); _code.write_u32_leb(2); _code.write_u32_leb((uint32_t)arrayOopDesc::base_offset_in_bytes(T_OBJECT));
-        // Card-table write barrier on arr
+        _code.write_u8(0x41); _code.write_s32_leb((int32_t)arrayOopDesc::base_offset_in_bytes(T_OBJECT));
+        _code.write_u8(0x6A); // i32.add
+        _code.write_u8(0x22); _code.write_u32_leb(_tmp_i32[0]); // local.tee elem_addr
+        _code.write_u8(0x20); _code.write_u32_leb(val_sl);
+        _code.write_u8(0x36); _code.write_u32_leb(2); _code.write_u32_leb(0);
+        // Card-table write barrier on exact element address &arr[idx]
         emit_card_barrier(_tmp_i32[0]);
-        sp -= 3;
+        emit_reload_stack(stack, old_sp - 3);
+        sp = old_sp - 3;
         break;
       }
       case 0x54: emit_array_store(T_BYTE,   0x3A, 0, WASM_TYPE_I32, false); break;
@@ -861,10 +915,43 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
           if (s3 != SLOT_TOP) _code.write_u8(0x20); if (s3 != SLOT_TOP) _code.write_u32_leb(stack_local((uint16_t)(old_sp - 3), slot_to_wasm_type(s3)));
           if (s2 != SLOT_TOP) _code.write_u8(0x20); if (s2 != SLOT_TOP) _code.write_u32_leb(stack_local((uint16_t)(old_sp - 2), slot_to_wasm_type(s2)));
           _code.write_u8(0x20); _code.write_u32_leb(stack_local((uint16_t)(old_sp - 1), slot_to_wasm_type(s1)));
-        } else {
-          // For dup2_x1 / dup2_x2, spill & bail out if not simple, or reload manually:
-          os::free(stack);
-          return false;
+        } else if (op == 0x5D) { // dup2_x1
+          WasmSlotType s1 = stack[old_sp - 1], s2 = stack[old_sp - 2], s3 = stack[old_sp - 3];
+          stack[old_sp - 3] = s2; stack[old_sp - 2] = s1; stack[old_sp - 1] = s3;
+          stack[old_sp]     = s2; stack[old_sp + 1] = s1;
+          sp = old_sp + 2;
+          emit_reload_stack(stack, old_sp - 3);
+          auto emit_slot = [&](int32_t orig_idx, WasmSlotType s) {
+            if (s != SLOT_TOP) {
+              _code.write_u8(0x20);
+              _code.write_u32_leb(stack_local((uint16_t)orig_idx, slot_to_wasm_type(s)));
+            }
+          };
+          emit_slot(old_sp - 2, s2);
+          emit_slot(old_sp - 1, s1);
+          emit_slot(old_sp - 3, s3);
+          emit_slot(old_sp - 2, s2);
+          emit_slot(old_sp - 1, s1);
+        } else { // dup2_x2 (0x5E)
+          WasmSlotType s1 = stack[old_sp - 1], s2 = stack[old_sp - 2];
+          WasmSlotType s3 = stack[old_sp - 3], s4 = stack[old_sp - 4];
+          stack[old_sp - 4] = s2; stack[old_sp - 3] = s1;
+          stack[old_sp - 2] = s4; stack[old_sp - 1] = s3;
+          stack[old_sp]     = s2; stack[old_sp + 1] = s1;
+          sp = old_sp + 2;
+          emit_reload_stack(stack, old_sp - 4);
+          auto emit_slot = [&](int32_t orig_idx, WasmSlotType s) {
+            if (s != SLOT_TOP) {
+              _code.write_u8(0x20);
+              _code.write_u32_leb(stack_local((uint16_t)orig_idx, slot_to_wasm_type(s)));
+            }
+          };
+          emit_slot(old_sp - 2, s2);
+          emit_slot(old_sp - 1, s1);
+          emit_slot(old_sp - 4, s4);
+          emit_slot(old_sp - 3, s3);
+          emit_slot(old_sp - 2, s2);
+          emit_slot(old_sp - 1, s1);
         }
         break;
       }
@@ -888,6 +975,16 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
       case 0x6F: _code.write_u8(0xA3); sp -= 2; break; // ddiv
       case 0x70: _code.write_u8(0x6F); sp--; break; // irem
       case 0x71: _code.write_u8(0x81); sp -= 2; break; // lrem
+      case 0x72: // frem (leaf C++ fmodf helper, no safepoint)
+        _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::frem_idx());
+        _code.write_u8(0x11); _code.write_u32_leb(7); _code.write_u32_leb(0); // (f32,f32)->f32
+        sp--;
+        break;
+      case 0x73: // drem (leaf C++ fmod helper, no safepoint)
+        _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::drem_idx());
+        _code.write_u8(0x11); _code.write_u32_leb(8); _code.write_u32_leb(0); // (f64,f64)->f64
+        sp -= 2;
+        break;
       case 0x74: // ineg: 0 - x
         _code.write_u8(0x21); _code.write_u32_leb(_tmp_i32[0]);
         _code.write_u8(0x41); _code.write_s32_leb(0);
@@ -1034,7 +1131,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
             _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)holder);
             _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::initialize_klass_idx());
             _code.write_u8(0x11); _code.write_u32_leb(2); _code.write_u32_leb(0);
-            emit_check_pending_exception(bci, dispatch_depth, is_single_block);
+            emit_check_pending_exception(bci, dispatch_depth, is_single_block, 1);
             emit_reload_oops(stack, sp);
             _code.write_u8(0x0B);
             emit_reload_stack(stack, sp);
@@ -1098,7 +1195,7 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
             _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)holder);
             _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::initialize_klass_idx());
             _code.write_u8(0x11); _code.write_u32_leb(2); _code.write_u32_leb(0);
-            emit_check_pending_exception(bci, dispatch_depth, is_single_block);
+            emit_check_pending_exception(bci, dispatch_depth, is_single_block, 1);
             emit_reload_oops(stack, sp);
             _code.write_u8(0x0B);
             emit_reload_stack(stack, sp);
@@ -1250,20 +1347,21 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
       case 0xC0: { // checkcast
         uint16_t cp_idx = cg_u16(code + bci + 1);
         Klass* target_klass = cp->resolved_klass_at(cp_idx);
-        _code.write_u8(0x21); _code.write_u32_leb(_tmp_i32[0]); // obj
+        emit_spill_stack(stack, sp);
+        uint32_t obj_sl = stack_local((uint16_t)(sp - 1), WASM_TYPE_I32);
         // Fast path: obj != 0 && obj->klass != target_klass -> slowpath
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
+        _code.write_u8(0x20); _code.write_u32_leb(obj_sl);
         _code.write_u8(0x41); _code.write_s32_leb(0);
         _code.write_u8(0x47); // i32.ne
         _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
+        _code.write_u8(0x20); _code.write_u32_leb(obj_sl);
         _code.write_u8(0x28); _code.write_u32_leb(2); _code.write_u32_leb((uint32_t)oopDesc::klass_offset_in_bytes());
         _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)target_klass);
         _code.write_u8(0x47); // i32.ne
         _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
-        emit_spill_oops(nullptr, 0);
+        emit_spill_oops(stack, sp);
         _code.write_u8(0x20); _code.write_u32_leb(0);
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
+        _code.write_u8(0x20); _code.write_u32_leb(obj_sl);
         _code.write_u8(0x41); _code.write_s32_leb((int32_t)(uintptr_t)target_klass);
         _code.write_u8(0x41); _code.write_s32_leb(WasmRuntimeHelpers::checkcast_idx());
         _code.write_u8(0x11); _code.write_u32_leb(4); _code.write_u32_leb(0);
@@ -1271,9 +1369,10 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
         _code.write_u8(0x04); _code.write_u8(WASM_TYPE_VOID);
         emit_exception_or_unwind(bci, dispatch_depth, is_single_block, 3);
         _code.write_u8(0x0B);
+        emit_reload_oops(stack, sp);
         _code.write_u8(0x0B);
         _code.write_u8(0x0B);
-        _code.write_u8(0x20); _code.write_u32_leb(_tmp_i32[0]);
+        emit_reload_stack(stack, sp);
         len = 3;
         break;
       }
@@ -1769,9 +1868,12 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
           len = 6;
         } else {
           len = 4;
-          if (sub == 0x15 || sub == 0x19) {
+          if (sub == 0x15) {
             _code.write_u8(0x20); _code.write_u32_leb(jvm_local(idx, WASM_TYPE_I32));
-            stack[sp++] = (sub == 0x19) ? SLOT_OOP : SLOT_INT;
+            stack[sp++] = SLOT_INT;
+          } else if (sub == 0x19) {
+            _code.write_u8(0x20); _code.write_u32_leb(jvm_oop_local(idx));
+            stack[sp++] = SLOT_OOP;
           } else if (sub == 0x16) {
             _code.write_u8(0x20); _code.write_u32_leb(jvm_local(idx, WASM_TYPE_I64));
             stack[sp++] = SLOT_LONG; stack[sp++] = SLOT_TOP;
@@ -1781,8 +1883,10 @@ bool WasmCodegen::emit_block(uint32_t blk_idx, uint32_t dispatch_depth, bool is_
           } else if (sub == 0x18) {
             _code.write_u8(0x20); _code.write_u32_leb(jvm_local(idx, WASM_TYPE_F64));
             stack[sp++] = SLOT_DOUBLE; stack[sp++] = SLOT_TOP;
-          } else if (sub == 0x36 || sub == 0x3A) {
+          } else if (sub == 0x36) {
             _code.write_u8(0x21); _code.write_u32_leb(jvm_local(idx, WASM_TYPE_I32)); sp--;
+          } else if (sub == 0x3A) {
+            _code.write_u8(0x21); _code.write_u32_leb(jvm_oop_local(idx)); sp--;
           } else if (sub == 0x37) {
             _code.write_u8(0x21); _code.write_u32_leb(jvm_local(idx, WASM_TYPE_I64)); sp -= 2;
           } else if (sub == 0x38) {
